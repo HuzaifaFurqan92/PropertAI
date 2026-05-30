@@ -1,4 +1,5 @@
-# 🏠 Real Estate AI Agent
+# 🏠 PropertAI
+Real Estate AI Agent
 
 A production-grade conversational AI backend for real estate search, built with FastAPI, Pinecone, LangChain, and Groq. Supports natural language queries, streaming responses, semantic caching, per-user chat history, and intelligent retrieval fallback.
 
