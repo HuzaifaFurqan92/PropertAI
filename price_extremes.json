@@ -1,0 +1,18 @@
+{
+  "max": {
+    "price_numeric": 2000000000,
+    "Location": "F-6, Islamabad, Islamabad Capital",
+    "Area": "8 Kanal",
+    "Price": "PKR2 Arab",
+    "Beds": "6",
+    "Baths": "6"
+  },
+  "min": {
+    "price_numeric": 500000,
+    "Location": "Gulberg, Lahore, Punjab",
+    "Area": "0.2 Marla",
+    "Price": "PKR5 Lakh",
+    "Beds": "1",
+    "Baths": "2"
+  }
+}

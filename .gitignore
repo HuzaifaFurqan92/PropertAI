@@ -1,0 +1,7 @@
+.env
+venv/
+__pycache__/
+chat_history
+semantic_cache.bak
+semantic_cache.dat
+semantic_cache.dir
