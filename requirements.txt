@@ -1,0 +1,15 @@
+streamlit
+numpy
+python-dotenv
+langchain==1.2.17
+langchain-community==0.4.1
+langchain-classic==1.0.4
+langchain-huggingface
+langchain-chroma
+langchain-groq
+langchain-core
+flashrank
+chromadb
+sentence-transformers
+torch
+lark

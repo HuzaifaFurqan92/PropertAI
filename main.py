@@ -7,11 +7,12 @@ import uvicorn
 import json
 
 # LangChain / Community Imports
-from langchain_community.query_constructors.pinecone import PineconeTranslator
+from langchain_community.query_constructors.chroma import ChromaTranslator
+from langchain_chroma import Chroma
 from langchain_classic.retrievers.self_query.base import SelfQueryRetriever
 from langchain_classic.chains.query_constructor.schema import AttributeInfo
 from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_pinecone import PineconeVectorStore
+
 from langchain_groq import ChatGroq
 from langchain_community.chat_message_histories import SQLChatMessageHistory
 
@@ -82,6 +83,9 @@ class LocalSemanticCache:
         return None
 
     def update(self, query: str, full_response: str):
+        if len(query.split()) <= 2:
+            print(f"⏭️ Skipping cache for short query: '{query}'")
+            return
         if not full_response or "[STREAM_ERROR" in full_response:
             return
         vector = self.embedding_model.embed_query(query)
@@ -193,10 +197,10 @@ def get_llm():
 print("Initializing AI components...")
 embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
 
-vector_store = PineconeVectorStore(
-    index_name="real-estate-listings", 
-    embedding=embeddings,
-)
+vector_store = Chroma(
+    collection_name="real-estate-listings", 
+    embedding_function=embeddings, 
+    persist_directory="./chroma_db")
 llm = get_llm()
 
 # --- INITIALIZE FLASH-RANK ENGINE ---
@@ -207,7 +211,16 @@ compressor = FlashrankRerank(top_n=5)
 
 # --- PROMPT TEMPLATE ---
 QA_CHAIN_PROMPT = ChatPromptTemplate.from_messages([
-    ("system", "You are a professional real estate agent. Use the context and chat history to answer. If you don't know the answer, say you don't have that listing.\nContext:\n{context}"),
+("system", """You are a professional real estate agent for Pakistan properties.
+STRICT RULES:
+- Only use properties from the context below. Never invent listings.
+- Never contradict or "correct" what you said in previous messages.
+- If the user says "yes" or "sure" after you listed properties, elaborate on the SAME properties — do NOT introduce new ones unless context contains them.
+- If the user says "yes" or "sure" after you asked "would you like to see more options?", then and only then treat it as a new search request.
+- Never say "I made an error" or "I must correct myself" unless the user explicitly pointed out a mistake.
+- If context is empty, rely entirely on chat history.
+Context:
+{context}"""),
     MessagesPlaceholder(variable_name="chat_history"),
     ("human", "{question}")
 ])
@@ -237,7 +250,7 @@ base_retriever = SelfQueryRetriever.from_llm(
     vector_store,
     "Property listings",
     metadata_field_info,
-    translator=PineconeTranslator(),
+    translator=ChromaTranslator(),
     search_kwargs={"k": 8},   # wider net to compensate
     verbose=True,
     enable_limit=False,       # prevent LLM from adding a k limit
@@ -268,6 +281,9 @@ def extract_city(query: str) -> str | None:
     return next((c.capitalize() for c in cities if c in q), None)
 
 def smart_fallback_retrieval(query: str) -> list:
+    if query == "__FOLLOWUP__":
+        print("⏭️ Follow-up detected — skipping retrieval")
+        return []
     print(f"\n🔍 Attempting Structured Self-Query for: '{query}'")
     try:
         docs = base_retriever.invoke(query)
@@ -275,50 +291,31 @@ def smart_fallback_retrieval(query: str) -> list:
         print(f"❌ SelfQueryRetriever failed: {e}")
         docs = []
 
-    
-
     if not docs:
-        print("⚠️ Activating fallback with Pinecone metadata filter...")
-
+        print("⚠️ Activating fallback with Chroma metadata filter...")
         price_limit = extract_price_limit(query)
         city = extract_city(query)
 
-        pinecone_filter = {}
+        chroma_filter = None
         if price_limit:
-            pinecone_filter["price_numeric"] = {"$lte": float(price_limit)}
+            chroma_filter = {"price_numeric": {"$lte": float(price_limit)}}
 
-        if pinecone_filter:
-            # Filter applied INSIDE Pinecone — before top_k cutoff
-            query_vector = embeddings.embed_query(query)
-            raw_results = vector_store._index.query(
-                vector=query_vector,
-                top_k=20,
-                include_metadata=True,
-                filter=pinecone_filter
+        try:
+            filtered_retriever = vector_store.as_retriever(
+                search_kwargs={"k": 20, "filter": chroma_filter} if chroma_filter
+                else {"k": 20}
             )
-            from langchain_core.documents import Document
-            docs = [
-                Document(
-                    page_content=m["metadata"].get("text", m["metadata"].get("combined_text", "")),
-                    metadata=m["metadata"]
-                )
-                for m in raw_results["matches"]
-            ]
-            # City post-filter in Python (Pinecone $contains not on all plans)
-            if city:
-                filtered = [d for d in docs if city.lower() in d.metadata.get("Location", "").lower()]
-                docs = filtered if filtered else docs  # don't wipe if city filter too strict
-            print(f"💰 Pinecone filter returned {len(docs)} docs")
-
-        else:
-            # No price filter — plain similarity fallback + city post-filter
-            docs = fallback_similarity_retriever.invoke(query)
+            docs = filtered_retriever.invoke(query)
+            # City filter in Python — avoids $contains issue entirely
             if city:
                 filtered = [d for d in docs if city.lower() in d.metadata.get("Location", "").lower()]
                 docs = filtered if filtered else docs
+            print(f"💰 Chroma fallback returned {len(docs)} docs")
+        except Exception as e:
+            print(f"❌ Chroma fallback failed: {e}")
+            docs = fallback_similarity_retriever.invoke(query)
 
     return deduplicate_docs(docs)
-
 
 def extract_price_limit(query: str) -> int | None:
     """Rough heuristic: detect 'under X crore/lakh' in query."""
@@ -351,6 +348,20 @@ rag_chain = (
     | llm
     | StrOutputParser()
 )
+# ADD this helper in main.py
+def build_retrieval_query(message: str, chat_history) -> str:
+    SHORT_FOLLOWUPS = {"yes", "no", "ok", "okay", "sure", "tell me more", "go on"}
+    if message.lower().strip() in SHORT_FOLLOWUPS and chat_history:
+        last_ai = next((m.content for m in reversed(chat_history) if m.type == "ai"), "")
+        # If last AI message was offering MORE options, do a fresh retrieval
+        more_triggers = ["more options", "other options", "would you like more", "shall i show more"]
+        if any(t in last_ai.lower() for t in more_triggers):
+            # Re-use the last user search query for retrieval
+            last_user = next((m.content for m in reversed(chat_history) if m.type == "human"), "")
+            return last_user  # retrieves same scope as original search
+        # Otherwise it's a "tell me more about these" follow-up — skip retrieval
+        return "__FOLLOWUP__"
+    return message
 
 class ChatQuery(BaseModel):
     message: str
@@ -383,7 +394,7 @@ async def chat_regular(query: ChatQuery):
             
         # Line 2: Cache Miss: Run the full vector-search and LLM pipeline
         response_text = rag_chain.invoke({
-            "question": query.message,
+            "question": build_retrieval_query(query.message, saved_messages),
             "chat_history": saved_messages
         })
         
@@ -441,7 +452,7 @@ async def chat_streaming(query: ChatQuery):
             try:
                 full_reply = ""
                 async for token in rag_chain.astream({
-                    "question": query.message,
+                    "question": build_retrieval_query(query.message, saved_messages),
                     "chat_history": saved_messages
                 }):
                     if token:
@@ -468,36 +479,31 @@ async def chat_streaming(query: ChatQuery):
 
 @app.get("/debug/price")
 async def debug_price(city: str = "Islamabad", max_price: int = 15000000):
-    test_vector = embeddings.embed_query(f"house in {city}")
-    result = vector_store._index.query(
-        vector=test_vector,
-        top_k=10,
-        include_metadata=True,
-        filter={"Location": {"$eq": city}}
+    chroma_filter = {"price_numeric": {"$lte": float(max_price)}}
+
+    results = vector_store.similarity_search_with_score(
+    f"house in {city}", k=10, filter=chroma_filter
     )
-    matches = []
-    for m in result["matches"]:
-        meta = m["metadata"]
-        matches.append({
-            "score": round(m["score"], 4),
-            "location": meta.get("Location"),
-            "price_numeric": meta.get("price_numeric"),
-            "under_budget": meta.get("price_numeric", 9e9) <= max_price
-        })
-    return {"matches": matches}
+
+# Then filter by city in Python after
+    return {"matches": [
+    {
+        "score": round(score, 4),
+        "location": doc.metadata.get("Location"),
+        "price_numeric": doc.metadata.get("price_numeric"),
+        "under_budget": doc.metadata.get("price_numeric", 9e9) <= max_price
+    }
+    for doc, score in results
+    if city.lower() in doc.metadata.get("Location", "").lower()
+]}
 
 @app.get("/debug/locations")
 async def debug_locations():
-    test_vector = embeddings.embed_query("house property")
-    result = vector_store._index.query(
-        vector=test_vector,
-        top_k=50,
-        include_metadata=True
-    )
+    results = vector_store.similarity_search_with_score("house property", k=50)
     locations = {}
-    for m in result["matches"]:
-        loc = m["metadata"].get("Location", "MISSING")
-        price = m["metadata"].get("price_numeric", "MISSING")
+    for doc, _ in results:
+        loc = doc.metadata.get("Location", "MISSING")
+        price = doc.metadata.get("price_numeric", "MISSING")
         if loc not in locations:
             locations[loc] = []
         locations[loc].append(price)
@@ -505,21 +511,18 @@ async def debug_locations():
 
 @app.get("/debug/islamabad")
 async def debug_islamabad():
-    test_vector = embeddings.embed_query("house in Islamabad")
-    result = vector_store._index.query(
-        vector=test_vector,
-        top_k=50,
-        include_metadata=True,
-        filter={"price_numeric": {"$lte": 15000000}}  # ← add price filter
+    chroma_filter = {"price_numeric": {"$lte": 15000000.0}}
+    results = vector_store.similarity_search_with_score(
+        "house in Islamabad", k=50, filter=chroma_filter
     )
     return [
         {
-            "location": m["metadata"].get("Location"),
-            "price_numeric": m["metadata"].get("price_numeric"),
-            "score": round(m["score"], 4)
+            "location": doc.metadata.get("Location"),
+            "price_numeric": doc.metadata.get("price_numeric"),
+            "score": round(score, 4)
         }
-        for m in result["matches"]
-        if "Islamabad" in m["metadata"].get("Location", "")
+        for doc, score in results
+        if "Islamabad" in doc.metadata.get("Location", "")
     ]
 
 # # --- METADATA INSPECTION ---

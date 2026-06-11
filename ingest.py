@@ -3,89 +3,15 @@ from dotenv import load_dotenv
 from langchain_community.document_loaders import DataFrameLoader
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_huggingface import HuggingFaceEmbeddings
-from langchain_pinecone import PineconeVectorStore
-from pinecone import Pinecone, ServerlessSpec
+from langchain_chroma import Chroma
 import os
-import time
 import re
 import json
 
 load_dotenv()
 
-
-# ─────────────────────────────────────────────
-# SUPERLATIVE HELPERS (used at query time)
-# ─────────────────────────────────────────────
-
-def is_superlative_query(message: str) -> str | None:
-    """Detects superlative intent. Returns 'max', 'min', or None."""
-    message_lower = message.lower()
-    max_keywords = [
-        "most expensive", "highest price", "priciest",
-        "costliest", "most costly", "maximum price",
-        "highest value", "top price"
-    ]
-    min_keywords = [
-        "cheapest", "least expensive", "lowest price",
-        "most affordable", "minimum price", "budget",
-        "lowest value", "most cheap"
-    ]
-    for kw in max_keywords:
-        if kw in message_lower:
-            return "max"
-    for kw in min_keywords:
-        if kw in message_lower:
-            return "min"
-    return None
-
-
-def get_extreme_property(direction: str) -> str:
-    """Directly queries Pinecone metadata to find the most/least expensive property."""
-    pc = Pinecone(api_key=os.getenv("PINECONE_API_KEY"))
-    index = pc.Index("real-estate-listings")
-
-    results = index.query(
-        vector=[0.0] * 384,
-        top_k=100,
-        include_metadata=True,
-        include_values=False
-    )
-
-    matches = results.get("matches", [])
-    if not matches:
-        return "I couldn't find any listings at the moment."
-
-    valid = [
-        m for m in matches
-        if m.get("metadata", {}).get("price_numeric", 0) > 0
-    ]
-
-    if not valid:
-        return "I couldn't find any listings with valid prices."
-
-    sorted_matches = sorted(
-        valid,
-        key=lambda x: x["metadata"].get("price_numeric", 0),
-        reverse=(direction == "max")
-    )
-
-    top = sorted_matches[0]["metadata"]
-    label = "most expensive" if direction == "max" else "cheapest"
-    price = top.get("price_numeric", 0)
-
-    if price >= 10_000_000:
-        price_str = f"PKR {price / 10_000_000:.1f} Crore"
-    elif price >= 100_000:
-        price_str = f"PKR {price / 100_000:.1f} Lakh"
-    else:
-        price_str = f"PKR {price:,}"
-
-    return (
-        f"The {label} property I have is located at "
-        f"{top.get('Location', 'N/A')}, "
-        f"priced at {price_str}. "
-        f"Area: {top.get('Area', 'N/A')}."
-    )
+CHROMA_PATH = os.getenv("CHROMA_PATH", "./chroma_db")
+COLLECTION_NAME = "real-estate-listings"
 
 
 # ─────────────────────────────────────────────
@@ -96,9 +22,7 @@ def clean_price_to_int(price_str) -> int:
     """
     Converts price strings like 'PKR1.25 Crore', 'PKR75 Lakh', 'PKR1.2 Arab'
     into a plain integer (PKR).
-    Arab = 1,000,000,000 (1 billion)
-    Crore = 10,000,000
-    Lakh = 100,000
+    Arab = 1,000,000,000 | Crore = 10,000,000 | Lakh = 100,000
     """
     if pd.isna(price_str):
         return 0
@@ -115,7 +39,6 @@ def clean_price_to_int(price_str) -> int:
     elif "lakh" in text:
         val *= 100_000
     else:
-        # Fallback: if the number is suspiciously small, assume Crore
         if val < 1000:
             val *= 10_000_000
 
@@ -137,18 +60,18 @@ def save_price_extremes(df: pd.DataFrame):
         "max": {
             "price_numeric": int(max_row["price_numeric"]),
             "Location": str(max_row.get("Location", "N/A")),
-            "Area": str(max_row.get("Area", "N/A")),
-            "Price": str(max_row.get("Price", "N/A")),
-            "Beds": str(max_row.get("Beds", "N/A")),
-            "Baths": str(max_row.get("Baths", "N/A")),
+            "Area":     str(max_row.get("Area",     "N/A")),
+            "Price":    str(max_row.get("Price",    "N/A")),
+            "Beds":     str(max_row.get("Beds",     "N/A")),
+            "Baths":    str(max_row.get("Baths",    "N/A")),
         },
         "min": {
             "price_numeric": int(min_row["price_numeric"]),
             "Location": str(min_row.get("Location", "N/A")),
-            "Area": str(min_row.get("Area", "N/A")),
-            "Price": str(min_row.get("Price", "N/A")),
-            "Beds": str(min_row.get("Beds", "N/A")),
-            "Baths": str(min_row.get("Baths", "N/A")),
+            "Area":     str(min_row.get("Area",     "N/A")),
+            "Price":    str(min_row.get("Price",    "N/A")),
+            "Beds":     str(min_row.get("Beds",     "N/A")),
+            "Baths":    str(min_row.get("Baths",    "N/A")),
         },
     }
 
@@ -166,14 +89,12 @@ def main():
     # 1. Load CSV
     df = pd.read_csv("raw_listings.csv")
     df.dropna(subset=["Price", "Location"], inplace=True)
-    # NOTE: do NOT drop_duplicates — cheap listings can have identical
-    # text to pricier ones and would get overwritten in Pinecone.
 
     # 2. Parse prices
     df["price_numeric"] = df["Price"].apply(clean_price_to_int)
     save_price_extremes(df)
 
-    # 3. Sanity check — print top 10 by price
+    # 3. Sanity check
     print("\nTop 10 most expensive listings:")
     print(df[["Price", "price_numeric", "Location"]]
           .sort_values(by="price_numeric", ascending=False)
@@ -188,7 +109,7 @@ def main():
         f"Beds: {x['Beds']}, Baths: {x['Baths']}."
     ), axis=1)
 
-    # 5. Keep only columns needed for vectorstore
+    # 5. Keep only columns needed
     final_df = df[["combined_text", "price_numeric", "Area", "Location"]].reset_index(drop=True)
 
     # 6. Load into LangChain documents
@@ -201,56 +122,46 @@ def main():
     docs = text_splitter.split_documents(documents)
     print(f"Split into {len(docs)} chunks for embedding")
 
-    # 8. Embeddings
-    embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
-
-    # 9. Pinecone setup
-    api_key = os.getenv("PINECONE_API_KEY")
-    pc = Pinecone(api_key=api_key)
-    index_name = "real-estate-listings"
-
-    existing_indexes = [idx.name for idx in pc.list_indexes()]
-
-    if index_name in existing_indexes:
-        desc = pc.describe_index(index_name)
-        if desc.dimension != 384:
-            print(f"Deleting existing index (wrong dimension: {desc.dimension})...")
-            pc.delete_index(index_name)
-            time.sleep(5)
-            existing_indexes.remove(index_name)
-
-    if index_name not in existing_indexes:
-        print(f"Creating new index: {index_name}...")
-        pc.create_index(
-            name=index_name,
-            dimension=384,
-            metric="cosine",
-            spec=ServerlessSpec(cloud="aws", region="us-east-1")
-        )
-        while not pc.describe_index(index_name).status["ready"]:
-            time.sleep(1)
-        print("✓ Index ready")
-
-    # 10. Assign stable unique IDs to every chunk
-    #     This prevents cheaper listings from being silently overwritten
-    #     by duplicate content hashes during upsert.
+    # 8. Assign stable unique IDs (prevents duplicate overwrites)
     for i, doc in enumerate(docs):
         doc.metadata["doc_id"] = str(i)
+        # Chroma requires metadata values to be str/int/float/bool only.
+        # Coerce price_numeric to float just in case pandas gave us numpy int64.
+        doc.metadata["price_numeric"] = float(doc.metadata.get("price_numeric", 0))
 
-    # 11. Batch upsert in chunks of 100
-    print(f"\nUploading {len(docs)} chunks to Pinecone...")
-    vector_store = PineconeVectorStore(index_name=index_name, embedding=embeddings)
+    # 9. Embeddings
+    print("\nLoading embeddings model...")
+    embeddings = HuggingFaceEmbeddings(model_name="all-MiniLM-L6-v2")
 
-    batch_size = 100
+    # 10. Wipe existing collection if it exists so re-runs are idempotent
+    if os.path.exists(CHROMA_PATH):
+        print(f"⚠️  Existing Chroma DB found at '{CHROMA_PATH}' — wiping for fresh ingest...")
+        import shutil
+        shutil.rmtree(CHROMA_PATH)
+
+    # 11. Batch upsert into Chroma
+    # Chroma handles persistence automatically via persist_directory.
+    # No API key, no cloud — it just writes to disk.
+    print(f"\nUploading {len(docs)} chunks to Chroma at '{CHROMA_PATH}'...")
+
+    ids = [doc.metadata["doc_id"] for doc in docs]
+    batch_size = 500   # Chroma handles larger batches than Pinecone safely
     total_batches = (len(docs) - 1) // batch_size + 1
+
+    vector_store = Chroma(
+        collection_name=COLLECTION_NAME,
+        embedding_function=embeddings,
+        persist_directory=CHROMA_PATH,
+    )
 
     for i in range(0, len(docs), batch_size):
         batch = docs[i:i + batch_size]
-        ids = [doc.metadata["doc_id"] for doc in batch]
-        vector_store.add_documents(batch, ids=ids)
+        batch_ids = ids[i:i + batch_size]
+        vector_store.add_documents(batch, ids=batch_ids)
         print(f"  ✓ Batch {i // batch_size + 1}/{total_batches} uploaded")
 
-    print("\n✅ Ingestion complete! All listings are now in Pinecone.")
+    print(f"\n✅ Ingestion complete! {len(docs)} chunks stored in Chroma at '{CHROMA_PATH}'.")
+    print("   You can now delete your PINECONE_API_KEY from .env — it's no longer needed.")
 
 
 if __name__ == "__main__":
